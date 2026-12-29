@@ -1,5 +1,5 @@
 // 로스 메뉴: 로스 보고와 기한 연장 기록, 하루 합계, 직급자 확인, 분류 관리, 복사
-// data, role, modal, head, esc, ico, save, uid, now 등은 app.js에 있습니다.
+// data, me, boss, modal, head, esc, ico 등은 app.js에, api, act, refresh는 account.js에 있습니다.
 const LOSS_TYPES = ['오픈', '업무 중', '마감'];
 const LOSS_REASONS = ['로스 폐기', '상미기한 폐기', '전처리 로스', '낙하', '기타'];
 const LOSS_UNITS = ['g', 'ea', 'ml'];
@@ -33,12 +33,12 @@ function lossTotals(reports) {
 }
 
 function renderLoss(out) {
-  const admin = role === '관리자', extending = lossTab === 'extend';
+  const admin = boss(), extending = lossTab === 'extend';
   const reports = data.losses.filter(r => r.date === lossDay), extensions = data.extensions.filter(r => r.date === lossDay);
   const waiting = [...reports, ...extensions].filter(r => !r.checked).length;
   const tab = (key, label, count) => `<button class="${lossTab === key ? 'active' : ''}" aria-pressed="${lossTab === key}" onclick="lossTab='${key}';filter='전체';render()">${label} <b>${count}</b></button>`;
   out.innerHTML = `<div class="heading"><div><div class="eyebrow">LOSS REPORT</div><h1>로스 보고</h1><p>로스와 기한 연장을 기록해요.</p></div><button class="btn" onclick="${extending ? 'extendForm()' : 'lossForm()'}">${extending ? '＋ 연장 기록' : '＋ 로스 등록'}</button></div>
-<div class="card"><div class="section-head loss-day"><div><h2>${shortDate(lossDay)} 기록</h2><p class="desc">${reports.length + extensions.length ? (waiting ? `확인 전 ${waiting}건` : '모두 확인했어요') : '아직 기록이 없어요'}</p></div><input type="date" class="role" aria-label="날짜 선택" value="${lossDay}" onchange="lossDay=this.value||today();render()"></div></div>
+<div class="card"><div class="section-head loss-day"><div><h2>${shortDate(lossDay)} 기록</h2><p class="desc">${reports.length + extensions.length ? (waiting ? `확인 전 ${waiting}건` : '모두 확인했어요') : '아직 기록이 없어요'}</p></div><input type="date" class="role" aria-label="날짜 선택" value="${lossDay}" onchange="pickDate(v=>lossDay=v,this.value)"></div></div>
 <div class="tabs">${tab('loss', '로스', reports.length)}${tab('extend', '기한 연장', extensions.length)}</div>
 ${extending ? extensions.map(extendCard).join('') || '<div class="card empty">이 날 기한을 연장한 품목이 없어요.</div>' : lossList(reports, admin)}`;
 }
@@ -84,7 +84,6 @@ function lossForm(id) {
 <button type="button" class="btn secondary add-line" onclick="addLossLine()">＋ 품목 추가</button>
 <div class="field"><label class="inline"><input type="checkbox" name="net" ${!r || r.net ? 'checked' : ''}> 기물 무게를 뺀 양이에요</label></div>
 <div class="field"><label for="loss-memo">메모 · 선택</label><textarea id="loss-memo" name="memo">${esc(r?.memo)}</textarea></div>
-<div class="field"><label for="loss-by">작성자</label><input id="loss-by" name="by" required maxlength="20" value="${esc(r?.by || data.lossBy)}"></div>
 <div class="actions"><button class="btn" id="loss-save">${r ? '수정 저장' : '로스 등록'}</button></div></form>`);
 }
 
@@ -111,13 +110,13 @@ function removeLossLine(button) {
 }
 
 // 휴대폰 사진은 용량이 커서 저장 전에 줄입니다.
-async function shrinkPhoto(file) {
+async function shrinkPhoto(file, max = 900) {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
-    const scale = Math.min(1, 900 / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
@@ -151,62 +150,56 @@ async function pickLossPhoto(input) {
 function saveLoss(e, id) {
   e.preventDefault();
   if (photosLoading) return;
-  const f = new FormData(e.target), old = id ? findRecord(id) : null;
-  const lines = [...e.target.querySelectorAll('.loss-line')].map(row => {
+  const f = new FormData(e.target), rows = [...e.target.querySelectorAll('.loss-line')];
+  const lines = rows.map(row => {
     const v = name => row.querySelector(`[data-f="${name}"]`).value.trim();
-    return { item: v('item'), qty: Number(v('qty')), unit: v('unit'), reason: v('reason'), kind: v('kind'), photo: row.querySelector('.loss-preview').getAttribute('src') || '' };
+    return { item: v('item'), qty: Number(v('qty')), unit: v('unit'), reason: v('reason'), kind: v('kind') };
   });
-  const by = f.get('by').trim();
-  if (!by || lines.some(l => !l.item)) return alert('품목과 작성자를 입력해 주세요.');
-  const report = {
-    id: old?.id || uid(), type: f.get('type'), date: f.get('date'), lines, by,
-    net: f.has('net'), memo: f.get('memo').trim(), time: old?.time || now(),
-    // 내용이 바뀌면 직급자가 다시 확인하도록 되돌립니다.
-    checked: '', edited: old ? `${role} · ${now()}` : '',
-  };
-  saveRecord('losses', report, old);
+  if (lines.some(l => !l.item)) return alert('품목을 입력해 주세요.');
+  const report = { type: f.get('type'), date: f.get('date'), net: f.has('net'), memo: f.get('memo') };
+  saveRecord('losses', id, report.date, async () => {
+    const photos = await Promise.all(rows.map(row => keepPhoto(row.querySelector('.loss-preview'))));
+    return { ...report, lines: lines.map((l, i) => ({ ...l, photo: photos[i] })) };
+  });
 }
 
-function saveRecord(list, record, old) {
-  const ok = commitLoss(() => {
-    data[list] = old ? data[list].map(r => r.id === old.id ? record : r) : [record, ...data[list]];
-    data.lossBy = record.by;
-  });
-  if (!ok) return;
-  lossDay = record.date;
-  lossTab = list === 'losses' ? 'loss' : 'extend';
-  filter = '전체';
-  render();
-  if (old) openRecord(record.id); else closeModal();
+// 새로 고른 사진만 올립니다. 저장에 실패해 다시 누르면 이미 올린 사진은 다시 올리지 않습니다.
+async function keepPhoto(preview) {
+  const src = preview.getAttribute('src') || '';
+  if (!src.startsWith('data:')) return src;
+  const url = await sendPhoto(src);
+  preview.src = url;
+  return url;
 }
 
-// 저장 공간이 부족하면 화면과 저장된 내용이 달라지지 않게 되돌립니다.
-function commitLoss(change) {
-  const before = { ...data };
-  change();
-  try { save(); return true; } catch {
-    Object.assign(data, before);
-    alert('이 기기의 저장 공간이 가득 차 저장하지 못했어요. 사진을 빼거나 지난 기록을 삭제한 뒤 다시 시도해 주세요.');
-    return false;
-  }
+async function saveRecord(list, id, date, makeBody) {
+  const before = lossDay;
+  const ok = await act(async () => {
+    const body = await makeBody();
+    await (id ? api('PUT', `${list}/${id}`, body) : api('POST', list, body));
+    lossDay = date;
+    lossTab = list === 'losses' ? 'loss' : 'extend';
+    filter = '전체';
+  });
+  if (!ok) { lossDay = before; return; }
+  if (id) openRecord(id); else closeModal();
 }
 
 // 로스와 기한 연장이 함께 쓰는 확인, 수정, 삭제 버튼
 function recordFooter(r, form) {
-  const admin = role === '관리자';
+  const admin = boss();
   return `${r.edited ? `<p class="meta">수정: ${esc(r.edited)}</p>` : ''}${r.checked ? `<p class="meta">확인: ${esc(r.checked)}</p>` : ''}
-<div class="actions wrap">${admin || !r.checked ? `<button class="btn white" onclick="removeRecord('${r.id}')">삭제</button><button class="btn secondary" onclick="${form}('${r.id}')">수정</button>` : ''}${admin ? `<button class="btn" onclick="checkRecord('${r.id}')">${r.checked ? '확인 취소' : '확인했어요'}</button>` : ''}</div>`;
+<div class="actions wrap">${admin || (r.mine && !r.checked) ? `<button class="btn white" onclick="removeRecord('${r.id}')">삭제</button><button class="btn secondary" onclick="${form}('${r.id}')">수정</button>` : ''}${admin ? `<button class="btn" onclick="checkRecord('${r.id}')">${r.checked ? '확인 취소' : '확인했어요'}</button>` : ''}</div>`;
 }
 
-function checkRecord(id) {
-  const list = listOf(id);
-  if (commitLoss(() => { data[list] = data[list].map(r => r.id === id ? { ...r, checked: r.checked ? '' : `${role} · ${now()}` } : r); })) { render(); openRecord(id); }
+async function checkRecord(id) {
+  const on = !findRecord(id).checked;
+  if (await act(() => api('POST', `${listOf(id)}/${id}/check`, { on }))) openRecord(id);
 }
 
-function removeRecord(id) {
-  const list = listOf(id);
+async function removeRecord(id) {
   if (!confirm('이 기록을 삭제할까요? 되돌릴 수 없어요.')) return;
-  if (commitLoss(() => { data[list] = data[list].filter(r => r.id !== id); })) { closeModal(); render(); }
+  if (await act(() => api('DELETE', `${listOf(id)}/${id}`))) closeModal();
 }
 
 // 기한 연장 기록
@@ -218,8 +211,9 @@ const dueItems = () => data.extensions.filter(isDue).sort((a, b) => a.to.localeC
 const dueTag = r => `<span class="tag due">상미기한 ${r.to === today() ? '오늘까지' : `지남 · ${shortDate(r.to)}`}</span>`;
 const dueCard = r => `<button class="focus-item due" onclick="extendDetail('${r.id}')"><span class="tags">${dueTag(r)}</span><b>${esc(r.item)}</b><span class="focus-meta">${shortDate(r.date)}에 연장 · ${esc(r.by)}</span></button>`;
 
-function finishExtend(id) {
-  if (commitLoss(() => { data.extensions = data.extensions.map(r => r.id === id ? { ...r, done: r.done ? '' : `${role} · ${now()}` } : r); })) { render(); extendDetail(id); }
+async function finishExtend(id) {
+  const on = !findRecord(id).done;
+  if (await act(() => api('POST', `extensions/${id}/done`, { on }))) extendDetail(id);
 }
 
 function extendCard(r) {
@@ -248,28 +242,26 @@ function extendForm(id) {
 <div class="loss-grid"><div class="field"><label for="extend-from">원래 기한 · 선택</label><input id="extend-from" type="date" name="from" value="${esc(r?.from)}"></div><div class="field"><label for="extend-to">새 기한</label><input id="extend-to" type="date" name="to" required value="${esc(r?.to)}"></div></div>
 <div class="loss-line">${photoField(r?.photo)}${photoPreview(r?.photo)}</div>
 <div class="field"><label for="extend-memo">메모 · 선택</label><textarea id="extend-memo" name="memo" placeholder="연장한 이유나 보관 상태">${esc(r?.memo)}</textarea></div>
-<div class="loss-grid"><div class="field"><label for="extend-date">연장한 날</label><input id="extend-date" type="date" name="date" required value="${r?.date || lossDay}"></div><div class="field"><label for="extend-by">작성자</label><input id="extend-by" name="by" required maxlength="20" value="${esc(r?.by || data.lossBy)}"></div></div>
+<div class="field"><label for="extend-date">연장한 날</label><input id="extend-date" type="date" name="date" required value="${r?.date || lossDay}"></div>
 <div class="actions"><button class="btn" id="loss-save">${r ? '수정 저장' : '연장 기록'}</button></div></form>`);
 }
 
 function saveExtend(e, id) {
   e.preventDefault();
   if (photosLoading) return;
-  const f = new FormData(e.target), old = id ? findRecord(id) : null, v = name => f.get(name).trim();
-  if (!v('item') || !v('by')) return alert('품목과 작성자를 입력해 주세요.');
+  const f = new FormData(e.target), v = name => f.get(name).trim(), preview = e.target.querySelector('.loss-preview');
+  if (!v('item')) return alert('품목을 입력해 주세요.');
   if (v('from') && v('to') <= v('from')) return alert('새 기한은 원래 기한보다 뒤여야 해요.');
-  saveRecord('extensions', {
-    id: old?.id || uid(), item: v('item'), from: v('from'), to: v('to'), date: v('date'), memo: v('memo'), by: v('by'),
-    photo: e.target.querySelector('.loss-preview').getAttribute('src') || '', time: old?.time || now(),
-    checked: '', edited: old ? `${role} · ${now()}` : '',
-  }, old);
+  saveRecord('extensions', id, v('date'), async () => ({
+    item: v('item'), from: v('from'), to: v('to'), date: v('date'), memo: v('memo'), photo: await keepPhoto(preview),
+  }));
 }
 
 // 직급자가 고치는 로스 분류
 const kindRow = name => `<div class="kind-row"><input data-old="${esc(name)}" aria-label="분류 이름" required maxlength="20" value="${esc(name)}"><button type="button" class="close" onclick="removeKind(this)" aria-label="분류 삭제">×</button></div>`;
 
 function kindForm() {
-  if (role !== '관리자') return;
+  if (!boss()) return;
   modal(`${head('로스 분류 관리')}<p class="desc">이름을 바꾸면 지난 보고에도 함께 적용돼요. 삭제한 분류는 새 보고에서만 빠지고 지난 보고에는 남아요.</p><form onsubmit="saveKinds(event)"><div id="kind-rows">${data.lossKinds.map(kindRow).join('')}</div><button type="button" class="btn secondary add-line" onclick="addKind()">＋ 분류 추가</button><div class="actions"><button class="btn">저장</button></div></form>`);
 }
 
@@ -284,18 +276,13 @@ function removeKind(button) {
   button.closest('.kind-row').remove();
 }
 
-function saveKinds(e) {
+async function saveKinds(e) {
   e.preventDefault();
   const rows = [...e.target.querySelectorAll('.kind-row input')].map(i => ({ old: i.dataset.old, name: i.value.trim() }));
   const names = rows.map(r => r.name);
   if (names.some(n => !n)) return alert('분류 이름을 입력해 주세요.');
   if (new Set(names).size !== names.length) return alert('같은 이름의 분류가 있어요.');
-  const renamed = new Map(rows.filter(r => r.old && r.old !== r.name).map(r => [r.old, r.name]));
-  const ok = commitLoss(() => {
-    data.lossKinds = names;
-    data.losses = data.losses.map(r => ({ ...r, lines: r.lines.map(l => renamed.has(l.kind) ? { ...l, kind: renamed.get(l.kind) } : l) }));
-  });
-  if (ok) { closeModal(); render(); }
+  if (await act(() => api('PUT', 'kinds', { kinds: rows }))) closeModal();
 }
 
 // 스프레드시트에 붙여 넣는 표. 품목명이 수식으로 실행되지 않게 막습니다.
@@ -315,6 +302,3 @@ async function copyText(text, button) {
     prompt('아래 내용을 길게 눌러 복사해 주세요.', text);
   }
 }
-
-// 홈 화면이 위 함수들을 쓰므로 모두 불러온 뒤에 시작합니다.
-layout();
